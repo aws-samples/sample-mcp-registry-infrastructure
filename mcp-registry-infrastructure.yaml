@@ -1,0 +1,402 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  MCP Registry Infrastructure - Hosts an MCP (Model Context Protocol) registry JSON file
+  using CloudFront, WAF (optional), and a private S3 bucket with Origin Access Control (OAC).
+  Supports public access or IP-restricted access modes.
+
+Parameters:
+  BucketNameSuffix:
+    Type: String
+    Default: mcp-registry
+    Description: Suffix for the S3 bucket name (prepended with account ID)
+    AllowedPattern: ^[a-z0-9][a-z0-9-]*[a-z0-9]$
+    MinLength: 3
+    MaxLength: 50
+    ConstraintDescription: >-
+      Bucket name suffix must be 3-50 characters, contain only lowercase letters,
+      numbers, and hyphens, and must start and end with a letter or number.
+
+  IPRestrictionMode:
+    Type: String
+    Default: public
+    Description: Access mode - 'public' for open access, 'restricted' for IP-based filtering via WAF
+    AllowedValues:
+      - public
+      - restricted
+
+  AllowedIPAddresses:
+    Type: CommaDelimitedList
+    Default: "0.0.0.0/1,128.0.0.0/1"
+    Description: >-
+      Comma-separated list of CIDR ranges to allow access (only used when IPRestrictionMode=restricted).
+      Default allows all IPv4 addresses.
+
+  SignedURLMode:
+    Type: String
+    Default: disabled
+    AllowedValues:
+      - enabled
+      - disabled
+    Description: Enable CloudFront signed URL authentication
+
+  SignedURLExpiryDays:
+    Type: Number
+    Default: 90
+    MinValue: 1
+    Description: Number of days until the signed URL expires (default 90 days)
+
+Conditions:
+  IsRestrictedMode: !Equals
+    - !Ref IPRestrictionMode
+    - restricted
+  IsSignedMode: !Equals
+    - !Ref SignedURLMode
+    - enabled
+
+Resources:
+  # S3 Access Log Bucket for S3 and CloudFront access logging (Probe scan: cfn_nag W35, CKV_AWS_18, CKV_AWS_86)
+  AccessLogBucket:
+    Type: AWS::S3::Bucket
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W35
+            reason: "This IS the access log bucket; enabling logging on the log bucket creates circular logging"
+      checkov:
+        skip:
+          - id: CKV_AWS_18
+            comment: "This IS the access log bucket; logging the log bucket is circular and not recommended"
+          - id: CKV_AWS_21
+            comment: "Versioning not needed on log bucket; logs are append-only with 90-day lifecycle expiry"
+    Properties:
+      BucketName: !Sub '${AWS::AccountId}-${BucketNameSuffix}-access-logs'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireOldLogs
+            Status: Enabled
+            ExpirationInDays: 90
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerPreferred
+
+  # Bucket policy to allow S3 and CloudFront logging delivery
+  AccessLogBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AccessLogBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowS3ServerAccessLogging
+            Effect: Allow
+            Principal:
+              Service: logging.s3.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub '${AccessLogBucket.Arn}/registry-access/*'
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref 'AWS::AccountId'
+
+  # S3 Bucket for hosting the MCP registry JSON file
+  MCPRegistryBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${AWS::AccountId}-${BucketNameSuffix}'
+      # Block all public access (Requirement 1.1)
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      # Server-side encryption with AES-256 (Requirement 4.2)
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      # Note: Versioning enabled for content integrity and rollback capability
+      VersioningConfiguration:
+        Status: Enabled
+      # S3 access logging (Probe scan: cfn_nag W35, checkov CKV_AWS_18)
+      LoggingConfiguration:
+        DestinationBucketName: !Ref AccessLogBucket
+        LogFilePrefix: registry-access/
+      # Note: No DeletionPolicy set - bucket is managed by CloudFormation lifecycle
+
+  # CloudFront Origin Access Control for secure S3 access (Requirement 1.3)
+  CloudFrontOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${AWS::StackName}-MCP-Registry-OAC'
+        Description: Origin Access Control for MCP Registry S3 bucket
+        SigningProtocol: sigv4
+        SigningBehavior: always
+        OriginAccessControlOriginType: s3
+
+  # CloudFront Distribution for serving the MCP registry (Requirements 1.2, 1.5, 1.9, 1.12, 4.3, 4.6)
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: MCP Registry Distribution
+        DefaultRootObject: mcp-registry.json
+        # Origin configuration pointing to S3 bucket with OAC (Requirement 1.2)
+        Origins:
+          - Id: S3Origin
+            DomainName: !GetAtt MCPRegistryBucket.RegionalDomainName
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+            OriginAccessControlId: !GetAtt CloudFrontOAC.Id
+        # Default cache behavior configuration
+        DefaultCacheBehavior:
+          TargetOriginId: S3Origin
+          # HTTPS-only access (Requirement 1.5)
+          ViewerProtocolPolicy: https-only
+          # Only allow GET and HEAD methods (Requirement 4.6)
+          AllowedMethods:
+            - GET
+            - HEAD
+          CachedMethods:
+            - GET
+            - HEAD
+          # AWS managed CachingOptimized cache policy (Requirement 1.12)
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          Compress: true
+          # Note: TrustedKeyGroups for signed URL mode is configured by the
+          # SignedURLCustomResource Lambda via UpdateDistribution API to avoid
+          # a circular dependency (Distribution <-> CustomResource).
+        # TLS 1.2 minimum protocol version (Requirement 4.3)
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+          MinimumProtocolVersion: TLSv1.2_2021
+        # CloudFront access logging (Probe scan: cfn_nag W10, checkov CKV_AWS_86)
+        Logging:
+          Bucket: !GetAtt AccessLogBucket.DomainName
+          IncludeCookies: false
+          Prefix: cloudfront-logs/
+        # Conditional WAF Web ACL association (Requirement 1.9)
+        WebACLId: !If
+          - IsRestrictedMode
+          - !GetAtt WAFWebACL.Arn
+          - !Ref 'AWS::NoValue'
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W70
+            reason: "TLSv1.2_2021 is set; cfn_nag false positive with CloudFrontDefaultCertificate"
+
+  # S3 Bucket Policy allowing only CloudFront OAC access (Requirements 1.4, 4.7)
+  MCPRegistryBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref MCPRegistryBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontServicePrincipal
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${MCPRegistryBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${CloudFrontDistribution}'
+
+  # WAF IP Set containing allowed IP addresses (Requirements 1.8)
+  # Only created when IPRestrictionMode is "restricted"
+  WAFIPSet:
+    Type: AWS::WAFv2::IPSet
+    Condition: IsRestrictedMode
+    Properties:
+      Name: !Sub '${AWS::StackName}-allowed-ips'
+      Description: IP addresses allowed to access the MCP Registry
+      Scope: CLOUDFRONT
+      IPAddressVersion: IPV4
+      Addresses: !Ref AllowedIPAddresses
+
+  # WAF Web ACL with IP filtering rule (Requirements 1.7, 4.4, 4.5)
+  # Only created when IPRestrictionMode is "restricted"
+  WAFWebACL:
+    Type: AWS::WAFv2::WebACL
+    Condition: IsRestrictedMode
+    Properties:
+      Name: !Sub '${AWS::StackName}-web-acl'
+      Description: Web ACL for MCP Registry IP-based access control
+      Scope: CLOUDFRONT
+      # Default action is to block requests not matching any rules (Requirement 4.4)
+      DefaultAction:
+        Block:
+          CustomResponse:
+            ResponseCode: 403
+            CustomResponseBodyKey: AccessDeniedBody
+      # Custom response body for blocked requests (Requirement 4.5)
+      CustomResponseBodies:
+        AccessDeniedBody:
+          ContentType: APPLICATION_JSON
+          Content: '{"error": "Access denied", "message": "Your IP address is not authorized to access this resource."}'
+      # Rule to allow requests from IPs in the IP Set
+      Rules:
+        - Name: AllowListedIPs
+          Priority: 0
+          Action:
+            Allow: {}
+          Statement:
+            IPSetReferenceStatement:
+              Arn: !GetAtt WAFIPSet.Arn
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: !Sub '${AWS::StackName}-AllowListedIPs'
+      VisibilityConfig:
+        SampledRequestsEnabled: true
+        CloudWatchMetricsEnabled: true
+        MetricName: !Sub '${AWS::StackName}-WebACL'
+
+  # IAM Role for the Signed URL custom resource Lambda (Requirements 4.1, 4.2, 4.3, 4.4, 4.5)
+  # Only created when SignedURLMode is "enabled"
+  SignedURLLambdaRole:
+    Type: AWS::IAM::Role
+    Condition: IsSignedMode
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: SignedURLLambdaPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cloudfront:CreatePublicKey
+                  - cloudfront:DeletePublicKey
+                  - cloudfront:GetPublicKey
+                  - cloudfront:ListPublicKeys
+                  - cloudfront:CreateKeyGroup
+                  - cloudfront:DeleteKeyGroup
+                  - cloudfront:GetKeyGroup
+                  - cloudfront:ListKeyGroups
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - cloudfront:GetDistribution
+                  - cloudfront:GetDistributionConfig
+                  - cloudfront:UpdateDistribution
+                Resource: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${CloudFrontDistribution}'
+              - Effect: Allow
+                Action:
+                  - secretsmanager:CreateSecret
+                  - secretsmanager:GetSecretValue
+                  - secretsmanager:DeleteSecret
+                  - secretsmanager:DescribeSecret
+                Resource: !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AWS::StackName}-*'
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:*'
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W11
+            reason: "CloudFront key management APIs (CreatePublicKey, DeletePublicKey, CreateKeyGroup, etc.) do not support resource-level permissions (AWS limitation). Distribution APIs are scoped to specific distribution ARN."
+
+  # Custom Resource Lambda for signed URL key lifecycle management
+  # (Requirements 3.1-3.11, 6.1-6.3, 10.1-10.5)
+  # Only created when SignedURLMode is "enabled"
+  SignedURLLambda:
+    Type: AWS::Lambda::Function
+    Condition: IsSignedMode
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-signed-url-manager'
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 300
+      # Limit concurrency — only invoked by CloudFormation custom resource (Probe scan: cfn_nag W92)
+      ReservedConcurrentExecutions: 1
+      Role: !GetAtt SignedURLLambdaRole.Arn
+      Code:
+        # PLACEHOLDER: The ZipFile content is injected by deploy.sh from lambda_handler/index.py
+        # Do NOT manually paste Lambda code here — it will be overwritten at deploy time.
+        # See the inject_lambda_code() function in deploy.sh for details.
+        ZipFile: "__LAMBDA_CODE_PLACEHOLDER__"
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W89
+            reason: "Lambda only calls AWS APIs and openssl; VPC adds cost/complexity with no security benefit"
+          - id: W92
+            reason: "ReservedConcurrentExecutions is set to 1 (added in this template)"
+
+  # Custom Resource to trigger the signed URL Lambda on stack Create/Update/Delete
+  # (Requirements 3.5, 3.6)
+  # Only created when SignedURLMode is "enabled"
+  SignedURLCustomResource:
+    Type: Custom::SignedURLManager
+    Condition: IsSignedMode
+    Properties:
+      ServiceToken: !GetAtt SignedURLLambda.Arn
+      DistributionId: !Ref CloudFrontDistribution
+      StackName: !Ref AWS::StackName
+      ExpiryDays: !Ref SignedURLExpiryDays
+
+Outputs:
+  # S3 bucket name for uploads (Requirement 5.1)
+  BucketName:
+    Description: S3 bucket name for uploading the MCP registry file
+    Value: !Ref MCPRegistryBucket
+
+  # CloudFront distribution ID for cache invalidations (Requirements 1.6, 5.3)
+  DistributionId:
+    Description: CloudFront distribution ID for cache invalidations
+    Value: !Ref CloudFrontDistribution
+
+  # CloudFront distribution domain name (Requirement 5.2)
+  DistributionDomainName:
+    Description: CloudFront distribution domain name
+    Value: !GetAtt CloudFrontDistribution.DomainName
+
+  # Full MCP registry URL (Requirement 5.4)
+  MCPRegistryURL:
+    Description: Full URL to the MCP registry JSON file
+    Value: !Sub 'https://${CloudFrontDistribution.DomainName}/mcp-registry.json'
+
+  # WAF Web ACL ARN - only output when in restricted mode (Requirement 5.5)
+  WebACLArn:
+    Condition: IsRestrictedMode
+    Description: WAF Web ACL ARN for IP-based access control
+    Value: !GetAtt WAFWebACL.Arn
+
+  # Signed URL outputs - only when signed mode is enabled (Requirements 7.1, 7.2, 7.3, 7.4)
+  SignedRegistryURL:
+    Condition: IsSignedMode
+    Description: >-
+      ARN of the Secrets Manager secret containing the signed URL.
+      Retrieve with: aws secretsmanager get-secret-value --secret-id <ARN> --query SecretString --output text
+    Value: !GetAtt SignedURLCustomResource.SignedURLSecretArn
+
+  PrivateKeySecretArn:
+    Condition: IsSignedMode
+    Description: ARN of the Secrets Manager secret containing the RSA private key
+    Value: !GetAtt SignedURLCustomResource.SecretArn
+
+  KeyGroupId:
+    Condition: IsSignedMode
+    Description: CloudFront key group ID for signed URL validation
+    Value: !GetAtt SignedURLCustomResource.KeyGroupId

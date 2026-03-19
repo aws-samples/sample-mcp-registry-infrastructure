@@ -1,0 +1,36 @@
+{
+  "servers": [
+    {
+      "server": {
+        "name": "aws-pricing",
+        "description": "AWS Pricing MCP Server - Get pricing information for AWS services",
+        "version": "1.0.0",
+        "packages": [
+          {
+            "registryType": "pypi",
+            "identifier": "awslabs.aws-pricing-mcp-server@latest",
+            "transport": {
+              "type": "stdio"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "server": {
+        "name": "aws-documentation",
+        "description": "AWS Documentation MCP Server - Search and read AWS documentation",
+        "version": "1.0.0",
+        "packages": [
+          {
+            "registryType": "pypi",
+            "identifier": "awslabs.aws-documentation-mcp-server@latest",
+            "transport": {
+              "type": "stdio"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

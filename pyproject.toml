@@ -1,0 +1,19 @@
+[project]
+name = "mcp-registry-infrastructure"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "boto3",
+    "cryptography",
+    "pyyaml",
+]
+
+[project.optional-dependencies]
+test = [
+    "pytest",
+    "hypothesis",
+    "cfn-lint",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

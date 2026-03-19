@@ -27,6 +27,8 @@ jobs:
 
       - name: Run unit tests
         run: uv run pytest
+        env:
+          AWS_DEFAULT_REGION: us-east-1
 
   cfn-lint:
     runs-on: ubuntu-latest
